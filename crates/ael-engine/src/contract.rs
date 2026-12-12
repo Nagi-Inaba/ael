@@ -337,6 +337,13 @@ impl<'b, 'a> ContractWorkspace<'b, 'a> {
         let input = normalized.as_str();
         let path = Path::new(input);
         #[cfg(windows)]
+        if matches!(path.components().next(), Some(std::path::Component::Prefix(prefix)) if prefix.kind().is_verbatim())
+            && path.components().any(|part| part == std::path::Component::ParentDir)
+        {
+            // Verbatim paths leave parent segments intact, even while resolving an existing ancestor.
+            return Err(outside());
+        }
+        #[cfg(windows)]
         if path.components().any(|component| match component {
             std::path::Component::Normal(part) => part
                 .to_str()
@@ -365,7 +372,7 @@ impl<'b, 'a> ContractWorkspace<'b, 'a> {
             }
             String::new()
         } else {
-            normalize_rel_path(".", relative).ok_or_else(outside)?
+            normalize_rel_path(".", &normalize_repo_path(relative)).ok_or_else(outside)?
         };
         let Some(root) = &self.root else {
             if file.is_empty() {
@@ -407,11 +414,12 @@ impl<'b, 'a> ContractWorkspace<'b, 'a> {
                         ),
                         _ => return Err(invalid()),
                     };
-                    let file = path.to_str().ok_or_else(invalid)?;
-                    return Ok((
-                        normalize_repo_path(if file.is_empty() { "." } else { file }).into_owned(),
-                        state,
-                    ));
+                    let relative = normalize_repo_path(path.to_str().ok_or_else(invalid)?);
+                    #[cfg(windows)]
+                    let file = normalize_rel_path(".", &relative).ok_or_else(outside)?;
+                    #[cfg(unix)]
+                    let file = relative.into_owned();
+                    return Ok((if file.is_empty() { ".".into() } else { file }, state));
                 }
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     match prefix.symlink_metadata() {

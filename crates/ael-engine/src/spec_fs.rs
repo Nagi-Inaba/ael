@@ -278,7 +278,7 @@ impl<'a> SpecDir<'a> {
                 "path `{target}` escapes repository root via symlink or traversal"
             ));
         }
-        let target_meta = if meta.file_type().is_symlink() {
+        let target_meta = if is_link(&meta) {
             std::fs::metadata(&canon_target)
                 .map_err(|e| format!("I/O error reading `{target}`: {e}"))?
         } else {

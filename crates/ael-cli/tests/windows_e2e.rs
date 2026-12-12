@@ -7,7 +7,8 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use ael_engine::{SpecDir, SpecPath};
+use ael_engine::{EditContractBatch, EditContractItem, SpecDir, SpecPath};
+use ael_model::ItemErrorCode;
 use ael_testkit::TestRepo;
 use serde_json::Value;
 
@@ -61,7 +62,10 @@ fn native_commands_read_and_lock_repo_with_windows_paths() {
     assert_eq!(posix, windows);
     let source_path = repo.path("src/lib.rs");
     for absolute in [&source_path, &source_path.canonicalize().unwrap()] {
-        let contract = run_json(repo.root(), &["contract", absolute.to_str().unwrap(), "--json"]);
+        let contract = run_json(
+            repo.root(),
+            &["contract", absolute.to_str().unwrap(), "--json"],
+        );
         assert_eq!(posix, contract);
     }
     run(repo.root(), &["lock"]);
@@ -75,6 +79,42 @@ fn native_commands_read_and_lock_repo_with_windows_paths() {
         )
         .is_object()
     );
+}
+
+#[test]
+fn contract_rejects_parent_traversal_in_verbatim_prospective_paths() {
+    let repo = TestRepo::new();
+    repo.with_kcl_mod("fixture", &[])
+        .spec("system.k", SYSTEM)
+        .write("src/lib.rs", "pub fn tick() {}\n");
+    let root = repo.root().canonicalize().unwrap();
+    let outside = format!(r"{}\missing\..\..\outside\future.rs", root.display());
+    let prospective = root.join(r"src\future.rs");
+    let output = ael(repo.root())
+        .args([
+            "contract",
+            &outside,
+            prospective.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(4));
+    let batch: EditContractBatch = serde_json::from_slice(&output.stdout).unwrap();
+    let [
+        EditContractItem::Error { error, .. },
+        EditContractItem::Ok { file, contract },
+    ] = batch.items.as_slice()
+    else {
+        panic!(
+            "expected an outside-repo error and an in-repo contract: {:?}",
+            batch.items
+        );
+    };
+    assert_eq!(error.code, ItemErrorCode::OutsideRepo);
+    assert_eq!(file, "src/future.rs");
+    assert!(!contract.exists);
 }
 
 fn junction(path: &Path, target: &Path) {
