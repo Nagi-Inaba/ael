@@ -2,21 +2,30 @@
 
 use std::collections::BTreeMap;
 use std::env;
+#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::fs::File;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ael_engine::GitRev;
 use anyhow::{Context, Result, ensure};
+#[cfg(unix)]
 use rustix::fs::{
     AtFlags, FileType, FlockOperation, Mode, OFlags, RawMode, fchmod, flock, mkdirat, open, openat,
     readlinkat, renameat, statat, symlinkat, unlinkat,
 };
+#[cfg(unix)]
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -328,6 +337,7 @@ fn apply_changes(changes: &[Change]) -> Result<()> {
 fn claude_path(root: &Path, global: bool, file: &str) -> Result<PathBuf> {
     if global {
         let home = env::var_os("HOME")
+            .or_else(|| if cfg!(windows) { env::var_os("USERPROFILE") } else { None })
             .filter(|value| !value.is_empty())
             .context("HOME is unset")?;
         Ok(PathBuf::from(home).join(file))
@@ -355,7 +365,11 @@ pub(super) fn git_hook_path(root: &Path) -> Result<Option<PathBuf>> {
             .stdout
             .strip_suffix(b"\n")
             .context("missing Git path")?;
-        Ok(PathBuf::from(OsStr::from_bytes(line)))
+        #[cfg(unix)]
+        let path = PathBuf::from(OsStr::from_bytes(line));
+        #[cfg(windows)]
+        let path = PathBuf::from(std::str::from_utf8(line.strip_suffix(b"\r").unwrap_or(line))?);
+        Ok(path)
     };
     let output = git(&["rev-parse", "--path-format=absolute", "--git-path", "hooks"])?;
     if output.stderr.starts_with(b"fatal: not a git repository") {
@@ -907,7 +921,11 @@ fn original_git_link(script: &[u8], blocks: &[GitBlock<'_>]) -> Result<Option<Pa
             "managed pre-commit wrapper has been edited"
         );
         let target: Vec<u8> = serde_json::from_slice(target)?;
-        return Ok(Some(PathBuf::from(OsStr::from_bytes(&target))));
+        #[cfg(unix)]
+        let path = PathBuf::from(OsStr::from_bytes(&target));
+        #[cfg(windows)]
+        let path = PathBuf::from(String::from_utf8(target)?);
+        return Ok(Some(path));
     }
     Ok(None)
 }
@@ -971,12 +989,12 @@ fn git_hook_command(
     use std::fmt::Write as _;
 
     if let Some(target) = original {
-        let saved = serde_json::to_string(target.as_os_str().as_bytes())?;
+        let saved = serde_json::to_string(target.as_os_str().as_encoded_bytes())?;
         writeln!(body, "{GIT_ORIGINAL}{saved}")?;
         let resolved = hook.parent().expect("hook has a parent").join(target);
         // Shell octal escapes preserve non-UTF-8 paths, and the sentinel preserves trailing newlines.
         body.push_str("orig=$(printf '%b' '");
-        for byte in resolved.as_os_str().as_bytes() {
+        for byte in resolved.as_os_str().as_encoded_bytes() {
             write!(body, "\\0{byte:03o}")?;
         }
         body.push_str("x') || exit $?\norig=${orig%?}\n\"$orig\" \"$@\" || exit $?\n");
@@ -1125,12 +1143,19 @@ impl ConfigFile {
         let parent = destination
             .parent()
             .expect("configuration files have a parent");
+        #[cfg(unix)]
         let entry = match open_config_dir(parent, false) {
             Ok(dir) => read_config_at(&dir, destination.file_name().unwrap()),
             Err(Errno::NOENT) => Ok(None),
             Err(err) => Err(err.into()),
         }
         .with_context(|| format!("reading {}", path.display()))?;
+        #[cfg(windows)]
+        let entry = match crate::windows_fs::hold_directory_chain(parent, false) {
+            Ok(_directories) => read_windows_config(&destination),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }.with_context(|| format!("reading {}", path.display()))?;
         Ok(Self {
             path,
             destination,
@@ -1163,6 +1188,7 @@ impl ConfigFile {
     }
 }
 
+#[cfg(unix)]
 fn open_config_dir(path: &Path, create: bool) -> rustix::io::Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut components = path.components();
@@ -1185,6 +1211,7 @@ fn open_config_dir(path: &Path, create: bool) -> rustix::io::Result<OwnedFd> {
     Ok(dir)
 }
 
+#[cfg(unix)]
 fn read_config_at(dir: impl AsFd, name: &OsStr) -> Result<Option<ConfigEntry>> {
     let stat = match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
@@ -1218,6 +1245,18 @@ fn read_config_at(dir: impl AsFd, name: &OsStr) -> Result<Option<ConfigEntry>> {
     }
 }
 
+#[cfg(windows)]
+fn read_windows_config(path: &Path) -> Result<Option<ConfigEntry>> {
+    let mut file = match crate::windows_fs::open_regular(path, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(ConfigEntry::Regular(FileContents { bytes, mode: 0o755 })))
+}
+
 pub(super) struct Change {
     file: ConfigFile,
     /// The entry the file should hold afterwards; `None` removes it.
@@ -1242,6 +1281,7 @@ impl Change {
             .with_context(|| format!("updating {}", self.file.path.display()))
     }
 
+    #[cfg(unix)]
     fn replace(&self, next: Option<&ConfigEntry>) -> Result<()> {
         let path = &self.file.destination;
         let parent = path.parent().expect("configuration files have a parent");
@@ -1298,6 +1338,33 @@ impl Change {
             let _ = unlinkat(&dir, &pending, AtFlags::empty());
         }
         result.context("publishing replacement")
+    }
+
+    #[cfg(windows)]
+    fn replace(&self, next: Option<&ConfigEntry>) -> Result<()> {
+        let path = &self.file.destination;
+        let parent = path.parent().expect("configuration files have a parent");
+        let directories = crate::windows_fs::hold_directory_chain(parent, true)?;
+        let _lock = crate::windows_fs::WorkspaceLock::acquire(parent)?;
+        let current = read_windows_config(path)?;
+        if current.as_ref() == next {
+            return Ok(());
+        }
+        ensure!(current == self.file.entry, "configuration changed during planning; rerun the command");
+        match next {
+            None => {
+                std::fs::remove_file(path)?;
+                drop(directories);
+                let _ = std::fs::remove_dir(parent);
+            }
+            Some(ConfigEntry::Regular(next)) => {
+                let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+                staged.write_all(&next.bytes)?;
+                staged.persist(path)?;
+            }
+            Some(ConfigEntry::Link(_)) => anyhow::bail!("restoring symlinked hooks is unavailable on Windows"),
+        }
+        Ok(())
     }
 }
 

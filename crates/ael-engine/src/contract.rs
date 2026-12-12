@@ -331,8 +331,22 @@ impl<'b, 'a> ContractWorkspace<'b, 'a> {
         if input.trim().is_empty() || input.contains('\0') {
             return Err(invalid());
         }
-        let input = input.replace('\\', "/");
-        let path = Path::new(&input);
+        #[cfg(unix)]
+        let normalized = input.replace('\\', "/");
+        #[cfg(unix)]
+        let input = normalized.as_str();
+        let path = Path::new(input);
+        #[cfg(windows)]
+        if path.components().any(|component| match component {
+            std::path::Component::Normal(part) => part
+                .to_str()
+                .is_none_or(|name| crate::spec_fs::validate_windows_component(name).is_err()),
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => !path.is_absolute(),
+            _ => false,
+        }) {
+            return Err(invalid());
+        }
+        #[cfg(unix)]
         let relative = if path.is_absolute() {
             let root = self.root.as_deref().ok_or_else(outside)?;
             path.strip_prefix(root)
@@ -341,9 +355,18 @@ impl<'b, 'a> ContractWorkspace<'b, 'a> {
                 .to_str()
                 .ok_or_else(invalid)?
         } else {
-            &input
+            input
         };
-        let file = normalize_rel_path(".", relative).ok_or_else(outside)?;
+        #[cfg(windows)]
+        let relative = input;
+        let file = if cfg!(windows) && path.is_absolute() {
+            if self.root.is_none() {
+                return Err(outside());
+            }
+            String::new()
+        } else {
+            normalize_rel_path(".", relative).ok_or_else(outside)?
+        };
         let Some(root) = &self.root else {
             if file.is_empty() {
                 return Err(invalid());
@@ -364,7 +387,11 @@ impl<'b, 'a> ContractWorkspace<'b, 'a> {
         };
 
         // Resolve the closest existing ancestor so prospective paths cannot escape via symlinks.
-        let candidate = root.join(file);
+        let candidate = if cfg!(windows) && path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(file)
+        };
         let mut prefix = candidate.as_path();
         loop {
             match prefix.canonicalize() {
@@ -381,7 +408,10 @@ impl<'b, 'a> ContractWorkspace<'b, 'a> {
                         _ => return Err(invalid()),
                     };
                     let file = path.to_str().ok_or_else(invalid)?;
-                    return Ok((if file.is_empty() { "." } else { file }.to_owned(), state));
+                    return Ok((
+                        normalize_repo_path(if file.is_empty() { "." } else { file }).into_owned(),
+                        state,
+                    ));
                 }
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     match prefix.symlink_metadata() {
@@ -392,9 +422,7 @@ impl<'b, 'a> ContractWorkspace<'b, 'a> {
                     if prefix == root {
                         return Err(ItemError::workspace(error));
                     }
-                    prefix = prefix
-                        .parent()
-                        .expect("candidate is below the workspace root");
+                    prefix = prefix.parent().ok_or_else(outside)?;
                 }
                 Err(error) if error.kind() == ErrorKind::NotADirectory => return Err(invalid()),
                 Err(error) => return Err(ItemError::workspace(error)),

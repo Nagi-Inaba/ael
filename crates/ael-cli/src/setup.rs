@@ -17,11 +17,15 @@ use inquire::ui::{Attributes, Color, RenderConfig, StyleSheet, Styled};
 use inquire::{Confirm, InquireError, Select};
 use itertools::Itertools as _;
 use owo_colors::{OwoColorize, Stream, Style};
+#[cfg(unix)]
 use rustix::fs::{FlockOperation, flock};
 
+#[cfg(unix)]
 use crate::daemon::client::{DaemonClient, read_daemon_info};
+#[cfg(unix)]
+use crate::daemon::block_on;
 use crate::daemon::{
-    DaemonRunConfig, ExposeMode, ServerMode, UiMode, block_on, router::has_embedded_ui,
+    DaemonRunConfig, ExposeMode, ServerMode, UiMode, router::has_embedded_ui,
     run_daemon_blocking,
 };
 use crate::hook::{Integration, State, install_integrations, preview_integrations, statuses};
@@ -312,6 +316,7 @@ fn run_wizard(root: &Path, args: SetupArgs) -> Result<ExitCode> {
     }
     let serve = choose_serve(render)?;
     if serve != Serve::No {
+        #[cfg(unix)]
         if let Some(server) = running_http_server(&root) {
             if server.serves_ui {
                 println!("Workbench is already running at {}", server.url);
@@ -336,6 +341,7 @@ fn run_wizard(root: &Path, args: SetupArgs) -> Result<ExitCode> {
                 },
             },
             idle_secs: 0,
+            #[cfg(unix)]
             foreground: true,
         })?;
     }
@@ -647,11 +653,13 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+#[cfg(unix)]
 struct RunningServer {
     url: String,
     serves_ui: bool,
 }
 
+#[cfg(unix)]
 fn running_http_server(root: &Path) -> Option<RunningServer> {
     let info = read_daemon_info(root)?;
     block_on(async {
@@ -665,6 +673,7 @@ fn running_http_server(root: &Path) -> Option<RunningServer> {
     })
 }
 
+#[cfg(unix)]
 async fn workbench_page_is_available(url: &str) -> bool {
     let page = async {
         let url = reqwest::Url::parse(url)?.join("/")?;
@@ -1080,6 +1089,10 @@ fn choose_spec(
 
 fn metadata(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
     match path.symlink_metadata() {
+        #[cfg(windows)]
+        Ok(entry) if crate::windows_fs::is_link(&entry) => {
+            Err(io::Error::other(format!("refusing reparse point {}", path.display())))
+        }
         Ok(entry) => Ok(Some(entry)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
@@ -1107,6 +1120,8 @@ fn contains_spec(dir: &Path) -> io::Result<bool> {
     for entry in dir.read_dir()? {
         let entry = entry?;
         let path = entry.path();
+        #[cfg(windows)]
+        metadata(&path)?;
         let kind = entry.file_type()?;
         if kind.is_file() && path.extension().is_some_and(|ext| ext == "k") {
             return Ok(true);
@@ -1133,8 +1148,12 @@ fn with_setup_workspace(
     initialize: impl FnOnce(&mut Vec<u8>) -> Result<bool>,
 ) -> Result<bool> {
     // Serialize setup invocations even when the user has already created an empty .ael directory.
+    #[cfg(unix)]
     let repo_dir = fs::File::open(root)?;
+    #[cfg(unix)]
     flock(&repo_dir, FlockOperation::LockExclusive)?;
+    #[cfg(windows)]
+    let _lock = crate::windows_fs::WorkspaceLock::acquire(root)?;
     let dir = root.join(".ael");
     ensure!(
         matches!(existing_workspace(&dir)?, Workspace::Fresh),

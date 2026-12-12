@@ -2,13 +2,12 @@
 //! runtime directory (`$XDG_RUNTIME_DIR/ael/<hash>/`), optional HTTP listener for the UI, and
 //! optional foreground `tailscale serve` HTTPS proxy (`--tailscale`).
 
-#[cfg(not(unix))]
-compile_error!("ael daemon requires Unix domain sockets and flock");
-
+#[cfg(unix)]
 pub(crate) mod client;
 pub(crate) mod protocol;
 pub(crate) mod router;
 
+#[cfg(unix)]
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -19,17 +18,25 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::process::{Child, Command as TokioCommand};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
+#[cfg(unix)]
+use tokio::sync::Notify;
 
+#[cfg(unix)]
 use self::client::{
     DaemonClient, current_binary_id, ensure_runtime_dir, info_path_for, read_daemon_info,
     runtime_dir_for, socket_path_for, stop_existing_daemon,
 };
+#[cfg(unix)]
 use self::protocol::DaemonInfo;
 pub(crate) use self::router::NamedWorkspace;
-use self::router::{DaemonState, build_http_router, build_uds_router, resolve_named_workspaces};
+use self::router::{DaemonState, build_http_router, resolve_named_workspaces};
+#[cfg(unix)]
+use self::router::build_uds_router;
 
 /// Default idle shutdown timeout for background `--uds-only` servers (15 minutes).
 pub(crate) const DEFAULT_IDLE_SECS: u64 = 900;
@@ -79,6 +86,7 @@ pub(crate) struct DaemonRunConfig {
     pub(crate) idle_secs: u64,
     /// Foreground interactive mode: stop any existing server for this worktree before binding,
     /// and handle `SIGHUP` gracefully in addition to `SIGINT`/`SIGTERM`.
+    #[cfg(unix)]
     pub(crate) foreground: bool,
 }
 
@@ -108,6 +116,7 @@ where
     rt.block_on(fut)
 }
 
+#[cfg(unix)]
 async fn run_daemon(cfg: DaemonRunConfig) -> Result<()> {
     let canonical_root = cfg
         .root
@@ -117,21 +126,7 @@ async fn run_daemon(cfg: DaemonRunConfig) -> Result<()> {
     let (http_addr, ui_dir, api_only, expose) = match &cfg.mode {
         ServerMode::UdsOnly => (None, None, false, ExposeMode::Local),
         ServerMode::Http { addr, ui, expose } => {
-            let (ui_dir, api_only) = match ui {
-                UiMode::ApiOnly => (None, true),
-                UiMode::Embedded => (None, false),
-                UiMode::Dir(dir) => {
-                    let canonical = dir
-                        .canonicalize()
-                        .with_context(|| format!("resolving UI directory {}", dir.display()))?;
-                    anyhow::ensure!(
-                        canonical.is_dir(),
-                        "{} is not a UI directory",
-                        canonical.display()
-                    );
-                    (Some(canonical), false)
-                }
-            };
+            let (ui_dir, api_only) = resolve_ui(ui)?;
             (Some(*addr), ui_dir, api_only, *expose)
         }
     };
@@ -351,6 +346,90 @@ async fn run_daemon(cfg: DaemonRunConfig) -> Result<()> {
     http_result
 }
 
+fn resolve_ui(ui: &UiMode) -> Result<(Option<PathBuf>, bool)> {
+    match ui {
+        UiMode::ApiOnly => Ok((None, true)),
+        UiMode::Embedded => Ok((None, false)),
+        UiMode::Dir(dir) => {
+            let canonical = dir
+                .canonicalize()
+                .with_context(|| format!("resolving UI directory {}", dir.display()))?;
+            anyhow::ensure!(canonical.is_dir(), "{} is not a UI directory", canonical.display());
+            Ok((Some(canonical), false))
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn run_daemon(cfg: DaemonRunConfig) -> Result<()> {
+    let ServerMode::Http { addr, ui, expose } = cfg.mode else {
+        bail!(
+            "`ael serve --uds-only` is unavailable on Windows. Run `ael serve` for the HTTP server."
+        );
+    };
+    let root = cfg
+        .root
+        .canonicalize()
+        .with_context(|| format!("resolving root {}", cfg.root.display()))?;
+    let workspaces = resolve_named_workspaces(&cfg.workspaces)?;
+    let (ui_dir, api_only) = resolve_ui(&ui)?;
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding HTTP listener on {addr}"))?;
+    let bound = listener.local_addr()?;
+    let local_url = format!("http://{bound}");
+    let (tailscale, url) = if expose == ExposeMode::Tailscale {
+        let (child, url) = start_tailscale_serve(bound).await?;
+        (Some(child), url)
+    } else {
+        (None, local_url.clone())
+    };
+    let state = Arc::new(
+        DaemonState::new(root, Some(url.clone()), ui_dir, api_only).with_named_workspaces(workspaces),
+    );
+    let app = build_http_router(Arc::clone(&state));
+    let idle_timeout = async move {
+        if cfg.idle_secs == 0 {
+            std::future::pending().await
+        } else {
+            let interval = watchdog_interval_ms().min(cfg.idle_secs.saturating_mul(1_000));
+            loop {
+                tokio::time::sleep(Duration::from_millis(interval)).await;
+                if state.idle_secs() >= cfg.idle_secs {
+                    break;
+                }
+            }
+        }
+    };
+    let tailscale_exit = async {
+        if let Some(mut child) = tailscale {
+            match child.wait().await {
+                Ok(status) => eprintln!("warning: `tailscale serve` exited unexpectedly ({status})"),
+                Err(error) => {
+                    eprintln!("warning: waiting for `tailscale serve` failed ({error})");
+                }
+            }
+        } else {
+            std::future::pending().await
+        }
+    };
+    let mut ctrl_c = tokio::signal::windows::ctrl_c().context("registering Ctrl+C handler")?;
+    eprintln!("ael serve listening on {local_url}");
+    if expose == ExposeMode::Tailscale {
+        eprintln!("  tailscale: {url}");
+    }
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = ctrl_c.recv() => {},
+                () = idle_timeout => {},
+                () = tailscale_exit => {},
+            }
+        })
+        .await
+        .context("serving HTTP UI")
+}
+
 async fn start_tailscale_serve(bound: SocketAddr) -> Result<(Child, String)> {
     let status_out = TokioCommand::new("tailscale")
         .args(["status", "--json"])
@@ -445,6 +524,7 @@ fn watchdog_interval_ms() -> u64 {
         .unwrap_or(DEFAULT_WATCHDOG_MS)
 }
 
+#[cfg(unix)]
 async fn wait_for_signal(foreground: bool) -> std::io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut sigterm = signal(SignalKind::terminate())?;

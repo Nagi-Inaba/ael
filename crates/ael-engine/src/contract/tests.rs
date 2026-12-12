@@ -15,6 +15,7 @@ fn kcl_core(body: &str) -> String {
 
 const AUTH: &str = "src/middleware/bearer-auth/index.ts";
 const AUTH_TEST: &str = "src/middleware/bearer-auth/index.test.ts";
+#[cfg(unix)]
 const HMAC: &str = "src/middleware/hmac-auth/index.ts";
 
 fn middleware_repo() -> TestRepo {
@@ -688,6 +689,7 @@ fn contract_projects_live_signature_and_lock_state() {
 }
 
 #[test]
+#[cfg(unix)]
 fn contract_batch_keeps_prospective_files_and_isolates_escapes() {
     let repo = middleware_repo();
     let workspace = ael_kcl::load_workspace(repo.root()).unwrap();

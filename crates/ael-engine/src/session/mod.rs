@@ -12,9 +12,14 @@ mod cache;
 mod reports;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
+#[cfg(windows)]
+use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1331,15 +1336,21 @@ fn snapshot_check_base(root: &Path, pinned: &GitRev) -> anyhow::Result<(TempDir,
     let git_dir = checkout.git_dir();
     // Keep HEAD and the worktree private while allowing change declarations to resolve
     // the original repository's other refs. Evaluation only reads Git metadata.
-    fs::write(
-        git_dir.join("commondir"),
-        repo.common_dir().as_os_str().as_bytes(),
-    )?;
+    #[cfg(unix)]
+    let common_dir = repo.common_dir().as_os_str().as_bytes();
+    #[cfg(windows)]
+    let common_dir = repo
+        .common_dir()
+        .to_str()
+        .context("Git common directory is not UTF-8")?
+        .as_bytes();
+    fs::write(git_dir.join("commondir"), common_dir)?;
     fs::write(git_dir.join("HEAD"), format!("{pinned}\n"))?;
     let mut index = repo.index_from_tree(&tree.id)?;
     index.set_path(git_dir.join("index"));
     index.write(Default::default(), Default::default())?;
 
+    #[cfg(unix)]
     let mut links = Vec::new();
     for entry in tree.traverse().breadthfirst.files()? {
         let kind = entry.mode.kind();
@@ -1360,9 +1371,28 @@ fn snapshot_check_base(root: &Path, pinned: &GitRev) -> anyhow::Result<(TempDir,
             "unsafe path in trusted-base Git tree: {}",
             entry.filepath
         );
+        #[cfg(unix)]
         let dest = worktree.join(OsStr::from_bytes(path));
+        #[cfg(windows)]
+        let dest = {
+            let path = std::str::from_utf8(path).context("trusted-base Git path is not UTF-8")?;
+            for part in path.split('/') {
+                crate::spec_fs::validate_windows_component(part)?;
+            }
+            if kind == EntryKind::Link {
+                // A native checkout can run without the privilege to create symbolic links.
+                // Omit source links and reject spec links before evaluating the snapshot.
+                ensure!(
+                    !path.split('/').any(|part| part.eq_ignore_ascii_case(".ael")),
+                    "symlink `{path}` is not allowed inside `.ael/`"
+                );
+                continue;
+            }
+            worktree.join(path.replace('/', "\\"))
+        };
         fs::create_dir_all(dest.parent().expect("Git tree entry has a parent"))?;
         let blob = repo.find_blob(entry.oid)?;
+        #[cfg(unix)]
         if kind == EntryKind::Link {
             links.push((dest, blob.detach().data));
         } else {
@@ -1371,11 +1401,15 @@ fn snapshot_check_base(root: &Path, pinned: &GitRev) -> anyhow::Result<(TempDir,
                 fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
             }
         }
+        #[cfg(windows)]
+        fs::File::create_new(&dest)?.write_all(&blob.data)?;
     }
 
+    #[cfg(unix)]
     for (link, target) in &links {
         symlink(OsStr::from_bytes(target), link)?;
     }
+    #[cfg(unix)]
     for (link, _) in links {
         // Keep external or dangling tracked links observable without exposing their targets.
         if !link

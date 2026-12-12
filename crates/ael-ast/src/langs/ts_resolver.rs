@@ -19,7 +19,10 @@ use serde_json::Value;
 
 use crate::langs::typescript::package_declares_esm;
 
+#[cfg(not(windows))]
 const VIRTUAL_ROOT: &str = "/ael-root";
+#[cfg(windows)]
+const VIRTUAL_ROOT: &str = "C:/ael-root";
 
 /// Parsed metadata and raw JSON from an indexed `package.json` manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]

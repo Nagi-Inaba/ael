@@ -63,7 +63,7 @@ fn run_ael(root: &Path, args: &[&str]) -> Output {
     Command::new(ael_bin())
         .current_dir(root)
         .env("AEL_NO_DAEMON", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", root.join(".git/ael-test-global-config"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("AEL_BASE")
         .args(args)

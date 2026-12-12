@@ -7,8 +7,11 @@ pub(crate) use install::{
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs::{self, DirBuilder, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{DirBuilder, File};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -16,6 +19,7 @@ use ael_engine::{CheckReport, FindingId};
 use ael_model::{AgentDiagnostic, Rule, Severity};
 use anyhow::{Context, Result, ensure};
 use itertools::Itertools as _;
+#[cfg(unix)]
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -70,6 +74,7 @@ mod error_counts {
 
 /// Resolve the worktree's XDG session file, rejecting a state directory inside the worktree.
 pub fn session_state_path(worktree_root: &Path, session_id: &str) -> Result<PathBuf> {
+    #[cfg(unix)]
     let base = match env::var_os("XDG_STATE_HOME").map(PathBuf::from) {
         Some(path) if path.is_absolute() => path,
         _ => {
@@ -80,6 +85,13 @@ pub fn session_state_path(worktree_root: &Path, session_id: &str) -> Result<Path
             home.join(".local/state")
         }
     };
+    #[cfg(windows)]
+    let base = ["XDG_STATE_HOME", "LOCALAPPDATA", "TEMP"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .map(PathBuf::from)
+        .find(|path| path.is_absolute())
+        .context("an absolute XDG_STATE_HOME, LOCALAPPDATA or TEMP is required")?;
     scoped_session_file(&base.join("ael/sessions"), worktree_root, session_id)
 }
 
@@ -146,6 +158,7 @@ fn safe_session_name(session_id: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 fn update_session_file<T>(
     path: &Path,
     update: impl FnOnce(&mut HookSessionState) -> Result<T>,
@@ -173,6 +186,31 @@ fn update_session_file<T>(
         Err(error) => return Err(error.into()),
     };
 
+    update_session(path, previous, update)
+}
+
+#[cfg(windows)]
+fn update_session_file<T>(
+    path: &Path,
+    update: impl FnOnce(&mut HookSessionState) -> Result<T>,
+) -> Result<T> {
+    let parent = path.parent().expect("session file has a parent");
+    let _directories = crate::windows_fs::hold_directory_chain(parent, true)?;
+    let lock = crate::windows_fs::open_regular(&path.with_extension("lock"), true)?;
+    lock.lock()?;
+    let previous = match crate::windows_fs::open_regular(path, false) {
+        Ok(file) => serde_json::from_reader(file)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => HookSessionState::default(),
+        Err(error) => return Err(error.into()),
+    };
+    update_session(path, previous, update)
+}
+
+fn update_session<T>(
+    path: &Path,
+    previous: HookSessionState,
+    update: impl FnOnce(&mut HookSessionState) -> Result<T>,
+) -> Result<T> {
     let mut state = previous.clone();
     let result = update(&mut state)?;
     if state != previous {
@@ -403,7 +441,7 @@ fn additional_context(event: &str, context: &str) -> Value {
     json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}})
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use ael_engine::{CheckOutcome, EvaluatedCheck};
     use ael_model::{AgentDiagnostic, Diagnostic, EntityKey, Rule, Severity, SourceLoc};

@@ -10,6 +10,7 @@ use gix::bstr::ByteSlice as _;
 use walkdir::WalkDir;
 
 use crate::git::{GitRepo, GitRev, join_repo_prefix, lookup_subtree, resolve_commit_tree};
+use crate::spec_fs::is_link;
 
 impl GitRepo<'_> {
     /// Return `true` iff the resolved Git `base` (default `HEAD`, matching `model/readonly-spec`)
@@ -119,7 +120,7 @@ impl GitRepo<'_> {
         let ael_dir = repo_root.join(".ael");
         let ael_dir_ok = match fs::symlink_metadata(&ael_dir) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if is_link(&meta) || !meta.is_dir() {
                     offending.insert(".ael".to_string());
                     false
                 } else {
@@ -137,43 +138,51 @@ impl GitRepo<'_> {
                 offending.insert(format!(".ael/{rel}"));
                 continue;
             }
-            let disk_path = ael_dir.join(rel);
-            let unchanged = match fs::symlink_metadata(&disk_path) {
-                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-                    fs::read(&disk_path).ok().as_deref() == Some(expected_bytes.as_slice())
+            #[cfg(unix)]
+            let actual = {
+                let disk_path = ael_dir.join(rel);
+                if fs::symlink_metadata(&disk_path)
+                    .is_ok_and(|meta| !is_link(&meta) && meta.is_file())
+                {
+                    fs::read(&disk_path).ok()
+                } else {
+                    None
                 }
-                _ => false,
             };
-            if !unchanged {
+            #[cfg(windows)]
+            let actual = crate::spec_fs::read_spec_bytes(repo_root, rel).ok().flatten();
+            if actual.as_deref() != Some(expected_bytes.as_slice()) {
                 offending.insert(format!(".ael/{rel}"));
             }
         }
 
         if ael_dir_ok {
-            for entry in WalkDir::new(&ael_dir)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|e| {
-                    if e.depth() == 0 {
-                        return true;
-                    }
-                    let name = e.file_name();
-                    e.file_type().is_symlink()
-                        || !((name == ".gen" && e.depth() == 1) || name == ".git")
-                })
-            {
+            let mut walk = WalkDir::new(&ael_dir).follow_links(false).into_iter();
+            while let Some(entry) = walk.next() {
                 let entry = entry.with_context(|| format!("walking `{}`", ael_dir.display()))?;
                 if entry.depth() == 0 {
+                    continue;
+                }
+                let kind = entry.file_type();
+                let link = kind.is_symlink();
+                #[cfg(windows)]
+                let link = link || is_link(&fs::symlink_metadata(entry.path())?);
+                let name = entry.file_name();
+                let excluded = (name == ".gen" && entry.depth() == 1) || name == ".git";
+                if kind.is_dir() && (link || excluded) {
+                    walk.skip_current_dir();
+                }
+                if excluded && !link {
                     continue;
                 }
                 let rel_path = entry.path().strip_prefix(&ael_dir).unwrap_or(entry.path());
                 let rel_lossy = rel_path.to_string_lossy();
                 let rel_norm = normalize_repo_path(&rel_lossy).into_owned();
-                if entry.file_type().is_symlink() {
+                if link {
                     offending.insert(format!(".ael/{rel_norm}"));
                     continue;
                 }
-                if entry.file_type().is_dir() {
+                if kind.is_dir() {
                     continue;
                 }
                 let is_expected_utf8 = rel_path

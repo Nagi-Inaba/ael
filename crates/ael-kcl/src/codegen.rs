@@ -11,7 +11,7 @@ use walkdir::WalkDir;
 
 use crate::layout::{
     KclManifest, PreparedWorkspace, WorkspaceLayout, ensure_gen_dir, ensure_real_dir,
-    ensure_real_dir_chain, is_staging_tmp_name, reject_symlinks_under, write_if_changed,
+    ensure_real_dir_chain, is_link, is_staging_tmp_name, reject_symlinks_under, write_if_changed,
 };
 
 /// KCL edition pinned by embedded ontology and generated packages.
@@ -96,7 +96,7 @@ pub fn materialize_packs(
         let pack_subdir = packs_dir.join(pack.as_ref());
         if !enabled_packs.contains(pack) {
             match fs::symlink_metadata(&pack_subdir) {
-                Ok(meta) if meta.file_type().is_symlink() => {
+                Ok(meta) if is_link(&meta) => {
                     bail!(
                         "refusing to write through symlink {}",
                         pack_subdir.display()
@@ -202,7 +202,7 @@ pub(crate) fn prune_gen_dir(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err.into()),
         };
-        if entry.file_type().is_symlink() || meta.file_type().is_symlink() {
+        if entry.file_type().is_symlink() || is_link(&meta) {
             bail!("refusing to write through symlink {}", path.display());
         }
         let rel = path.strip_prefix(gen_dir).unwrap_or(path);

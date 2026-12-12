@@ -1704,7 +1704,10 @@ mod tests {
         );
         repo.annotated_tag("v1.0", "release v1.0");
 
-        let gix_repo = gix::open(repo.root()).unwrap();
+        let gix_repo = gix::open_opts(
+            repo.root(),
+            gix::open::Options::default().config_overrides(["gitoxide.core.protectWindows=false"]),
+        ).unwrap();
         commit_entries(
             &gix_repo,
             &[
@@ -1806,10 +1809,8 @@ mod tests {
         let separate_worktree = TestRepo::non_git();
         let config_path = host.path(".git/config");
         let mut config = fs::read_to_string(&config_path).unwrap();
-        config.push_str(&format!(
-            "\n[core]\n\tworktree = {}\n",
-            separate_worktree.root().display()
-        ));
+        let worktree = separate_worktree.root().to_str().unwrap();
+        config.push_str(&format!("\n[core]\n\tworktree = {worktree:?}\n"));
         fs::write(&config_path, config).unwrap();
 
         let err = SymbolIndex::at_revision(host.root(), &[], "HEAD").unwrap_err();

@@ -15,21 +15,31 @@ use ael_engine::{
 };
 use ael_model::ResolveEntityError;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+#[cfg(unix)]
+use axum::extract::DefaultBodyLimit;
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::uri::Authority;
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, any, get, post};
+use axum::routing::{MethodRouter, any, get};
+#[cfg(unix)]
+use axum::routing::post;
 use axum::{Json, Router};
 use serde::Serialize;
-use serde_json::{Value, json};
-use tokio::sync::{Mutex, Notify};
+use serde_json::Value;
+#[cfg(unix)]
+use serde_json::json;
+use tokio::sync::Mutex;
+#[cfg(unix)]
+use tokio::sync::Notify;
 
+use super::protocol::{ApiErrorEnvelope, CliContextRequest, CliRpc};
+#[cfg(unix)]
 use super::protocol::{
-    ApiErrorEnvelope, CliAnchorScanRequest, CliCheckRequest, CliContextRequest,
+    CliAnchorScanRequest, CliCheckRequest,
     CliContractsRequest, CliDiffRequest, CliHistoryRequest, CliLockRequest, CliMapRequest,
-    CliReconcileRequest, CliRpc, CliScanJsonlRequest, CliScanRequest, CliShowRequest, DaemonInfo,
+    CliReconcileRequest, CliScanJsonlRequest, CliScanRequest, CliShowRequest, DaemonInfo,
 };
 
 type EngineSlot = Arc<Mutex<Option<Engine>>>;
@@ -54,14 +64,18 @@ impl Workspace {
 
 /// Shared daemon state holding lazy per-workspace engines.
 pub(crate) struct DaemonState {
+    #[cfg(unix)]
     pub(crate) root: PathBuf,
+    #[cfg(unix)]
     pub(crate) binary_id: String,
+    #[cfg(unix)]
     pub(crate) socket: PathBuf,
     pub(crate) http_url: Option<String>,
     workspaces: BTreeMap<String, Workspace>,
     ui_dir: Option<PathBuf>,
     api_only: bool,
     last_activity: AtomicU64,
+    #[cfg(unix)]
     shutdown: Arc<Notify>,
 }
 
@@ -69,22 +83,29 @@ impl DaemonState {
     /// Create daemon state serving `root` as `self`.
     pub(crate) fn new(
         root: PathBuf,
+        #[cfg(unix)]
         binary_id: String,
+        #[cfg(unix)]
         socket: PathBuf,
         http_url: Option<String>,
         ui_dir: Option<PathBuf>,
         api_only: bool,
+        #[cfg(unix)]
         shutdown: Arc<Notify>,
     ) -> Self {
         Self {
             workspaces: BTreeMap::from([("self".to_owned(), Workspace::new(root.clone()))]),
+            #[cfg(unix)]
             root,
+            #[cfg(unix)]
             binary_id,
+            #[cfg(unix)]
             socket,
             http_url,
             ui_dir,
             api_only,
             last_activity: AtomicU64::new(now_epoch_secs()),
+            #[cfg(unix)]
             shutdown,
         }
     }
@@ -109,6 +130,7 @@ impl DaemonState {
         now_epoch_secs().saturating_sub(self.last_activity.load(Ordering::Relaxed))
     }
 
+    #[cfg(unix)]
     pub(crate) fn request_shutdown(&self) {
         self.shutdown.notify_waiters();
     }
@@ -171,6 +193,7 @@ impl DaemonState {
 }
 
 /// Build the Unix-domain-socket router (control + CLI RPC + read-only UI API).
+#[cfg(unix)]
 pub(crate) fn build_uds_router(state: Arc<DaemonState>) -> Router {
     Router::new()
         .route("/_daemon/health", get(daemon_health))
@@ -313,6 +336,7 @@ async fn api_fallback(method: Method) -> Response {
 // Daemon control handlers
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 async fn daemon_health(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
     state.touch();
     Json(DaemonInfo {
@@ -324,6 +348,7 @@ async fn daemon_health(State(state): State<Arc<DaemonState>>) -> impl IntoRespon
     })
 }
 
+#[cfg(unix)]
 async fn daemon_shutdown(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
     state.request_shutdown();
     Json(json!({ "ok": true }))
@@ -334,6 +359,7 @@ async fn daemon_shutdown(State(state): State<Arc<DaemonState>>) -> impl IntoResp
 // ---------------------------------------------------------------------------
 
 /// Answer `R` with the raw engine report, exactly as the CLI evaluates it in process.
+#[cfg(unix)]
 async fn cli_rpc<R: CliRpc>(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<R>,
@@ -345,6 +371,7 @@ async fn cli_rpc<R: CliRpc>(
 }
 
 /// Answer `R`, a request without fields, whatever body the caller sent.
+#[cfg(unix)]
 async fn cli_rpc_unit<R: CliRpc + Default>(
     state: State<Arc<DaemonState>>,
 ) -> Result<Response, ApiRejection> {
@@ -1082,7 +1109,7 @@ fn now_epoch_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::daemon::client::DaemonClient;

@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,6 +18,7 @@ use clap::Args;
 use fs_err as fs;
 use itertools::Itertools as _;
 use serde::Serialize;
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
 #[derive(Args)]
@@ -53,8 +57,14 @@ pub(crate) fn run(root: &Path, args: WatchArgs) -> Result<ExitCode> {
 }
 
 async fn stream(engine: &mut Engine, args: WatchArgs) -> Result<()> {
+    #[cfg(unix)]
     let mut interrupt = signal(SignalKind::interrupt())?;
+    #[cfg(windows)]
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    #[cfg(unix)]
     let mut terminate = signal(SignalKind::terminate())?;
+    #[cfg(windows)]
+    let mut terminate = tokio::signal::windows::ctrl_break()?;
     let mut polls = tokio::time::interval(Duration::from_millis(args.interval_ms.get()));
     let options = CheckOptions {
         strict: args.strict,
@@ -165,11 +175,17 @@ struct WorkspaceState {
 
 #[derive(PartialEq, Eq)]
 struct FileStamp {
+    #[cfg(unix)]
     device: u64,
+    #[cfg(unix)]
     inode: u64,
     size: u64,
+    #[cfg(unix)]
     modified: (i64, i64),
+    #[cfg(unix)]
     changed: (i64, i64),
+    #[cfg(windows)]
+    modified: u64,
 }
 
 impl WorkspaceState {
@@ -218,17 +234,27 @@ fn collect_files(
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         };
+        #[cfg(windows)]
+        if crate::windows_fs::is_link(&metadata) {
+            continue;
+        }
         if metadata.is_dir() {
             collect_files(&path, spec, files)?;
         } else {
             files.insert(
                 path,
                 FileStamp {
+                    #[cfg(unix)]
                     device: metadata.dev(),
+                    #[cfg(unix)]
                     inode: metadata.ino(),
-                    size: metadata.size(),
+                    size: metadata.len(),
+                    #[cfg(unix)]
                     modified: (metadata.mtime(), metadata.mtime_nsec()),
+                    #[cfg(unix)]
                     changed: (metadata.ctime(), metadata.ctime_nsec()),
+                    #[cfg(windows)]
+                    modified: metadata.last_write_time(),
                 },
             );
         }

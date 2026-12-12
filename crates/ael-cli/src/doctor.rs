@@ -1,17 +1,24 @@
-use std::fs::{self, Permissions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use ael_engine::{Engine, SpecDir};
 use anyhow::{Context, Result};
-use rustix::fs::{Access, access};
-use rustix::io::Errno;
-use rustix::process::{Pid, test_kill_process};
+#[cfg(unix)]
+use rustix::{
+    fs::{Access, access},
+    io::Errno,
+    process::{Pid, test_kill_process},
+};
 use serde::Serialize;
 use serde_json::Value;
 
+#[cfg(unix)]
 use crate::daemon::client::{read_daemon_info, socket_path_for};
 use crate::hook::{self, HookStatus, State as HookState};
 use crate::{exit_from_bool, open_engine, write_json};
@@ -108,9 +115,11 @@ pub(crate) fn run(
     let root = root
         .canonicalize()
         .with_context(|| format!("resolving {}", root.display()))?;
-    let scratch = tempfile::Builder::new()
-        .prefix("ael-doctor-")
-        .permissions(Permissions::from_mode(0o700))
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("ael-doctor-");
+    #[cfg(unix)]
+    builder.permissions(Permissions::from_mode(0o700));
+    let scratch = builder
         .tempdir()
         .context("creating KCL scratch directory")?;
     // SAFETY: CLI dispatch reaches this command on the main thread before any threads
@@ -173,10 +182,22 @@ pub(crate) fn ael_on_path() -> bool {
 
 /// Whether an executable named `name` is on `PATH`.
 pub(crate) fn on_path(name: &str) -> bool {
+    #[cfg(windows)]
+    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
     std::env::var_os("PATH").is_some_and(|paths| {
         std::env::split_paths(&paths).any(|dir| {
-            let bin = dir.join(name);
-            bin.is_file() && access(&bin, Access::EXEC_OK).is_ok()
+            #[cfg(unix)]
+            {
+                let bin = dir.join(name);
+                bin.is_file() && access(&bin, Access::EXEC_OK).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                extensions
+                    .split(';')
+                    .filter(|extension| extension.starts_with('.'))
+                    .any(|extension| dir.join(format!("{name}{extension}")).is_file())
+            }
         })
     })
 }
@@ -410,6 +431,7 @@ fn integration_checks(root: &Path) -> Vec<Check> {
     results
 }
 
+#[cfg(unix)]
 fn daemon_check(root: &Path, use_daemon: bool) -> Check {
     if !use_daemon {
         return Check::ok(Id::Daemon, "disabled (AEL_NO_DAEMON / --no-daemon)");
@@ -430,4 +452,9 @@ fn daemon_check(root: &Path, use_daemon: bool) -> Check {
         Id::Daemon,
         "idle/on-demand (auto-starts on first hook or CLI call)",
     )
+}
+
+#[cfg(windows)]
+fn daemon_check(_root: &Path, _use_daemon: bool) -> Check {
+    Check::ok(Id::Daemon, "direct execution on Windows")
 }

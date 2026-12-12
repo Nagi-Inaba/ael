@@ -16,6 +16,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "derive_more",
+ "dunce",
  "fs-err",
  "gix",
  "globset",
@@ -64,6 +65,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

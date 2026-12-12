@@ -1,10 +1,11 @@
-//! Directory-fd contained `.ael/` specification, lockfile, and repo-local file operations.
+//! Repository-contained `.ael/` specification, lockfile, and local file operations.
 //!
 //! Callers construct a [`SpecDir`] rooted at the repository directory and a validated [`SpecPath`]
 //! before calling [`SpecDir::write_k`] or [`SpecDir::delete_k`]. On Unix, every path component
 //! under `.ael/` is traversed using `openat` + `O_NOFOLLOW` and `statat` + `SYMLINK_NOFOLLOW`,
 //! writing through an exclusive temp file and atomic `renameat` to prevent symlink escapes and
-//! TOCTOU races.
+//! TOCTOU races. On Windows, directory handles exclude reparse points and keep the traversed
+//! directories open against rename while the operation is in progress.
 
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -75,6 +76,15 @@ impl SpecPath {
                         return Err(EngineError::InvalidInput(format!(
                             "cannot modify generated or metadata directory `{name}`"
                         )));
+                    }
+                    #[cfg(windows)]
+                    {
+                        if name.eq_ignore_ascii_case(".gen") || name.eq_ignore_ascii_case(".git") {
+                            return Err(EngineError::InvalidInput(format!(
+                                "cannot modify generated or metadata directory `{name}`"
+                            )));
+                        }
+                        validate_windows_component(name)?;
                     }
                     segments.push(name.to_string());
                 }
@@ -169,8 +179,7 @@ impl<'a> SpecDir<'a> {
         platform::delete_spec_file(self.repo_root, path.segments(), path.as_str())
     }
 
-    /// Read a controlled regular file directly under `.ael/` (e.g. `ael.lock`) using
-    /// dirfd-contained `O_DIRECTORY | O_NOFOLLOW` traversal.
+    /// Read a controlled regular file directly under `.ael/` (e.g. `ael.lock`).
     ///
     /// Returns `Ok(None)` if `.ael/` or `.ael/<filename>` does not exist, and errors if `.ael/` or
     /// `<filename>` is a symlink, escapes `.ael/`, or is not a regular file.
@@ -211,7 +220,7 @@ impl<'a> SpecDir<'a> {
         Ok(Some(lock))
     }
 
-    /// Atomically write `.ael/ael.lock` inside `.ael/` using dirfd-contained symlink-safe I/O.
+    /// Atomically write `.ael/ael.lock` while preventing symlink escapes.
     ///
     /// # Errors
     /// Returns an error if `.ael/` is missing/symlinked, serialization fails, or atomic write
@@ -294,9 +303,38 @@ impl<'a> SpecDir<'a> {
     }
 }
 
-#[cfg(not(unix))]
-compile_error!("ael requires a Unix target for O_NOFOLLOW/dirfd containment");
+pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(unix)]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
 
+#[cfg(windows)]
+pub(crate) fn read_spec_bytes(repo_root: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
+    let segments: Vec<String> = relative.split('/').map(str::to_owned).collect();
+    platform::read_spec_bytes(repo_root, &segments)
+}
+
+#[cfg(windows)]
+pub(crate) fn validate_windows_component(name: &str) -> EngineResult<()> {
+    gix::validate::path::component(name.as_bytes().into(), None, Default::default())
+        .map_err(|error| {
+            EngineError::InvalidInput(format!("invalid Windows path `{name}`: {error}"))
+        })?;
+    if name.ends_with(['.', ' ']) || name.chars().any(char::is_control) {
+        return Err(EngineError::InvalidInput(format!("invalid Windows path `{name}`")));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 mod platform {
     use std::fs;
     use std::io::{Read as _, Write as _};
@@ -537,3 +575,7 @@ mod platform {
         Ok(())
     }
 }
+
+#[cfg(windows)]
+#[path = "spec_fs/windows.rs"]
+mod platform;

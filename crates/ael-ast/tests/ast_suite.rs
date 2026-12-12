@@ -2485,16 +2485,19 @@ replace example.com/new v1.2.3 => "../provider" // workspace replacement
         ("deps/provider/private/provider.go", "package private\n"),
     ]);
     let root = repo.root().canonicalize().unwrap();
-    let absolute =
-        |target: &str| format!("module example.com/old\nreplace example.com/new => \"{target}\"\n");
-    let deps = format!("{}/deps/./other/../provider", root.display());
+    let absolute = |target: &str| {
+        let target = serde_json::to_string(target).unwrap();
+        format!("module example.com/old\nreplace example.com/new => {target}\n")
+    };
+    let raw_root = std::path::absolute(repo.root()).unwrap();
+    let deps = format!("{}/deps/./other/../provider", raw_root.display());
     repo.write(manifest, &absolute(&deps));
     let mut index = SymbolIndex::build(&root, &[]);
     let package = "deps/provider/private/provider.go";
     assert_imports(&index, caller, package);
     index.replace_file(manifest, &absolute("../deps/provider"));
     assert_imports(&index, caller, package);
-    let outside = format!("{}-other/deps/provider", root.display());
+    let outside = format!("{}-other/deps/provider", raw_root.display());
     index.replace_file(manifest, &absolute(&outside));
     assert_imports(&index, caller, "");
 }

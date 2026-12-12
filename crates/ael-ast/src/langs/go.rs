@@ -451,13 +451,17 @@ impl Replacement {
             let target = normalize_absolute_path(target);
             let checkout = normalize_absolute_path(workspace_root?);
             let relative = target.strip_prefix(checkout).ok()?;
-            return relative.to_str().map(str::to_owned);
+            return relative
+                .to_str()
+                .map(|path| crate::paths::normalize_repo_path(path).into_owned());
         }
         normalize_rel_path(module_root, path)
     }
 }
 
 fn normalize_absolute_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let path = dunce::simplified(path);
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
@@ -513,6 +517,12 @@ impl GoManifest {
         }
         let Some(target) = unquote_go_string(target) else {
             return;
+        };
+        #[cfg(windows)]
+        let target = if target.starts_with(".\\") || target.starts_with("..\\") {
+            Cow::Owned(target.replace('\\', "/"))
+        } else {
+            target
         };
         let replacement = if target_versions.is_empty()
             && (Path::new(target.as_ref()).is_absolute()
@@ -638,7 +648,12 @@ fn unquote_go_string(raw: &str) -> Option<Cow<'_, str>> {
                     decoded.push(ch);
                     continue;
                 }
-                let (radix, digits, initial) = match chars.next()? {
+                let escaped = chars.next()?;
+                if matches!(escaped, '\\' | '"') {
+                    decoded.push(escaped);
+                    continue;
+                }
+                let (radix, digits, initial) = match escaped {
                     'x' => (16, 2, 0),
                     'u' => (16, 4, 0),
                     'U' => (16, 8, 0),

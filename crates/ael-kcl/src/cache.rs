@@ -24,7 +24,10 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use ael_model::{Change, Graph, PackId, Workspace};
@@ -36,7 +39,7 @@ use crate::codegen::{
     ONTOLOGY_FILES, PACK_FILES, is_gen_subpath, materialized_gen_dirs, prune_gen_dir,
     resolve_contained_dep_path,
 };
-use crate::layout::{KclManifest, WorkspaceLayout, reject_symlinks_under};
+use crate::layout::{KclManifest, WorkspaceLayout, is_link, reject_symlinks_under};
 
 // Bump whenever evaluation semantics or the private wire representation change.
 const FORMAT: &[u8] = b"ael-kcl-workspace-v2";
@@ -51,7 +54,7 @@ pub(crate) fn load(ael_dir: &Path) -> anyhow::Result<Workspace> {
 fn load_portable(ael_dir: &Path) -> Option<Workspace> {
     if env::var_os("AEL_NO_CACHE").as_deref() == Some("1".as_ref())
         || env::var_os("KCL_DEBUG_ERROR").is_some()
-        || !fs::symlink_metadata(ael_dir).ok()?.is_dir()
+        || !fs::symlink_metadata(ael_dir).is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
     {
         return None;
     }
@@ -65,7 +68,10 @@ fn load_portable(ael_dir: &Path) -> Option<Workspace> {
     }
     reject_symlinks_under(&gen_dir).ok()?;
 
+    #[cfg(unix)]
     let dir = cache_dir(root.parent()?)?;
+    #[cfg(windows)]
+    let (dir, _directory_guards) = windows_cache_dir(root.parent()?)?;
     dir.to_str()?;
     let (inputs, manifest) = Inputs::read(&root).ok()?;
     let vendor_empty = vendor_is_empty();
@@ -76,11 +82,11 @@ fn load_portable(ael_dir: &Path) -> Option<Workspace> {
         return Some(workspace);
     }
 
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .ok()?;
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(&dir).ok()?;
     let meta = fs::symlink_metadata(&dir).ok()?;
     if !meta.is_dir() || !private_metadata(&meta) || meta.permissions().readonly() {
         return None;
@@ -143,7 +149,8 @@ struct Inputs(Vec<InputEntry>);
 impl Inputs {
     fn read(root: &Path) -> anyhow::Result<(Self, KclManifest)> {
         let manifest_path = root.join("kcl.mod");
-        anyhow::ensure!(fs::symlink_metadata(&manifest_path)?.is_file());
+        let metadata = fs::symlink_metadata(&manifest_path)?;
+        anyhow::ensure!(metadata.is_file() && !is_link(&metadata));
         let manifest_bytes = fs::read(manifest_path)?;
         let manifest: KclManifest = toml::from_str(std::str::from_utf8(&manifest_bytes)?)?;
         let mut deps = Vec::new();
@@ -175,6 +182,8 @@ impl Inputs {
             let relative = entry.path().strip_prefix(root)?;
             anyhow::ensure!(relative.to_str().is_some());
             let kind = entry.file_type();
+            #[cfg(windows)]
+            anyhow::ensure!(!is_link(&fs::symlink_metadata(entry.path())?));
             // Directory structure participates in KCL's file-versus-package resolution.
             let entry_item = if kind.is_dir() {
                 InputEntry::Dir(relative.to_path_buf())
@@ -266,10 +275,14 @@ fn absolute_env(name: &str) -> Option<PathBuf> {
 fn vendor_is_empty() -> bool {
     // KCL checks both the explicit package map and the ambient vendor directory for
     // internal imports. A vendor package can shadow an otherwise identical workspace.
+    #[cfg(unix)]
+    let home = absolute_env("HOME");
+    #[cfg(windows)]
+    let home = absolute_env("USERPROFILE").or_else(|| absolute_env("HOME"));
     let vendor = if env::var_os("KCL_PKG_PATH").is_some() {
         absolute_env("KCL_PKG_PATH")
     } else {
-        absolute_env("HOME").map(|home| home.join(".kcl/kpm"))
+        home.map(|home| home.join(".kcl/kpm"))
     };
     vendor.is_some_and(|path| match fs::read_dir(path) {
         Ok(mut entries) => entries.next().is_none(),
@@ -277,6 +290,7 @@ fn vendor_is_empty() -> bool {
     })
 }
 
+#[cfg(unix)]
 fn cache_dir(repo_root: &Path) -> Option<PathBuf> {
     let path = absolute_env("XDG_CACHE_HOME")
         .or_else(|| absolute_env("HOME").map(|home| home.join(".cache")))
@@ -305,8 +319,59 @@ fn cache_dir(repo_root: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(unix)]
 fn private_metadata(meta: &fs::Metadata) -> bool {
     meta.uid() == rustix::process::getuid().as_raw() && meta.mode() & 0o022 == 0
+}
+
+#[cfg(windows)]
+fn windows_cache_dir(repo_root: &Path) -> Option<(PathBuf, Vec<File>)> {
+    let root = absolute_env("LOCALAPPDATA").or_else(|| absolute_env("TEMP"))?;
+    if root.components().any(|part| part == Component::ParentDir) {
+        return None;
+    }
+    let ancestors: Vec<_> = root.ancestors().filter(|path| path.has_root()).collect();
+    let mut guards: Vec<File> = ancestors.into_iter().rev().map(open_cache_directory).collect::<Option<_>>()?;
+    let mut dir = root.canonicalize().ok()?;
+    for name in ["ael", "kcl"] {
+        dir.push(name);
+        if dir.starts_with(repo_root) {
+            return None;
+        }
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+        guards.push(open_cache_directory(&dir)?);
+        dir = dir.canonicalize().ok()?;
+        if dir.starts_with(repo_root) {
+            return None;
+        }
+    }
+    Some((dir, guards))
+}
+
+#[cfg(windows)]
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+#[cfg(windows)]
+fn open_cache_directory(path: &Path) -> Option<File> {
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const SHARE_READ_WRITE: u32 = 3;
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_READ_WRITE)
+        .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+        .open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    (metadata.is_dir() && private_metadata(&metadata)).then_some(file)
+}
+
+#[cfg(windows)]
+fn private_metadata(meta: &fs::Metadata) -> bool {
+    !is_link(meta)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -329,13 +394,7 @@ fn read_entry(path: &Path, key: &str) -> Option<Workspace> {
     if !directory.is_dir() || !private_metadata(&directory) {
         return None;
     }
-    let fd = rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK,
-        rustix::fs::Mode::empty(),
-    )
-    .ok()?;
-    let mut file = File::from(fd);
+    let mut file = open_cache_entry(path)?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || !private_metadata(&meta) {
         return None;
@@ -366,7 +425,24 @@ fn read_entry(path: &Path, key: &str) -> Option<Workspace> {
     })
 }
 
+#[cfg(unix)]
+fn open_cache_entry(path: &Path) -> Option<File> {
+    rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::empty(),
+    )
+    .ok().map(File::from)
+}
+
+#[cfg(windows)]
+fn open_cache_entry(path: &Path) -> Option<File> {
+    fs::OpenOptions::new().read(true).custom_flags(OPEN_REPARSE_POINT).open(path).ok()
+}
+
 fn write_entry(path: &Path, key: &str, workspace: &Workspace) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    crate::layout::reject_if_symlink(path)?;
     let wire = CachedWorkspace {
         graph: Cow::Borrowed(&workspace.graph),
         changes: workspace

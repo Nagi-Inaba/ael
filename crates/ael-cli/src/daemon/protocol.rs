@@ -1,6 +1,8 @@
 //! Shared JSON request/response types for CLI-to-daemon UDS RPC and HTTP UI endpoints.
 
-use std::{fmt, path::PathBuf};
+use std::fmt;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 use ael_engine::schema::RenderedContext;
 use ael_engine::{
@@ -17,6 +19,7 @@ use serde::{Deserialize, Serialize};
 /// A CLI request: the daemon answers it at `PATH`, and the CLI evaluates it in process when no
 /// daemon is available. Both run [`CliRpc::evaluate`].
 pub(crate) trait CliRpc: Serialize + DeserializeOwned + Send + 'static {
+    #[cfg_attr(windows, allow(dead_code))]
     const PATH: &'static str;
     type Response: Serialize + DeserializeOwned + Send + 'static;
 
@@ -25,6 +28,7 @@ pub(crate) trait CliRpc: Serialize + DeserializeOwned + Send + 'static {
 
 /// Persisted metadata for an active per-worktree daemon (`daemon.json` in the runtime dir)
 /// and health payload returned by `GET /_daemon/health`.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DaemonInfo {
     pub(crate) pid: u32,

@@ -6,6 +6,8 @@ mod doctor;
 mod hook;
 mod setup;
 mod watch;
+#[cfg(windows)]
+mod windows_fs;
 
 use std::collections::HashSet;
 use std::io::{self, IsTerminal as _, Read, Write};
@@ -30,11 +32,14 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use serde_json::Value;
 
+#[cfg(unix)]
 use crate::daemon::client::{ClientError, ensure_daemon, read_daemon_info, stop_existing_daemon};
+#[cfg(unix)]
+use crate::daemon::protocol::DaemonInfo;
 use crate::daemon::protocol::{
     ApiErrorCode, ApiErrorDetail, CheckFlags, CliCheckRequest, CliContextRequest,
     CliContractsRequest, CliDiffRequest, CliHistoryRequest, CliLockRequest, CliMapRequest,
-    CliReconcileRequest, CliRpc, CliScanJsonlRequest, CliScanRequest, CliShowRequest, DaemonInfo,
+    CliReconcileRequest, CliRpc, CliScanJsonlRequest, CliScanRequest, CliShowRequest,
     ScanPath,
 };
 use crate::daemon::{
@@ -559,6 +564,7 @@ fn main() -> ExitCode {
                 workspaces,
                 mode,
                 idle_secs: effective_idle,
+                #[cfg(unix)]
                 foreground: !uds_only,
             }) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -635,6 +641,7 @@ fn dispatch(
             }
             Ok(ExitCode::SUCCESS)
         }
+        #[cfg(unix)]
         Commands::Serve { stop: true, .. } => {
             let canon = root
                 .canonicalize()
@@ -647,6 +654,7 @@ fn dispatch(
             }
             Ok(ExitCode::SUCCESS)
         }
+        #[cfg(unix)]
         Commands::Serve {
             status: true, json, ..
         } => {
@@ -688,6 +696,12 @@ fn dispatch(
                 writeln!(out, "No running ael server for {}", canon.display())?;
             }
             Ok(ExitCode::FAILURE)
+        }
+        #[cfg(windows)]
+        Commands::Serve { stop: true, .. } | Commands::Serve { status: true, .. } => {
+            Err(EngineError::InvalidInput(
+                "`ael serve --status` and `--stop` are unavailable on Windows. Use Ctrl+C in the server console to stop it.".into(),
+            ).into())
         }
         Commands::Serve { .. } | Commands::Watch(_) | Commands::Setup(_) => {
             unreachable!("main runs serve, watch and setup directly")
@@ -1021,9 +1035,19 @@ fn contract_path_key(root: Option<&Path>, input: &str) -> Option<String> {
     if input.trim().is_empty() || input.contains('\0') {
         return None;
     }
-    let input = input.replace('\\', "/");
-    let path = Path::new(&input);
+    #[cfg(unix)]
+    let normalized = input.replace('\\', "/");
+    #[cfg(unix)]
+    let input = normalized.as_str();
+    let path = Path::new(input);
+    #[cfg(windows)]
+    let canonical;
     let relative = if path.is_absolute() {
+        #[cfg(windows)]
+        let path = {
+            canonical = path.canonicalize().ok();
+            canonical.as_deref().unwrap_or(path)
+        };
         path.strip_prefix(root?).ok()?
     } else {
         path
@@ -1036,7 +1060,7 @@ fn contract_path_key(root: Option<&Path>, input: &str) -> Option<String> {
             Component::ParentDir => {
                 parts.pop()?;
             }
-            Component::RootDir | Component::Prefix(_) => unreachable!("relative path"),
+            Component::RootDir | Component::Prefix(_) => return None,
         }
     }
     Some(parts.join("/"))
@@ -1324,6 +1348,9 @@ fn architect_session_enabled() -> bool {
 /// socket when enabled and `.ael/` exists. Fall back to in-process execution if the daemon is
 /// unavailable or transport fails, and propagate structured server errors directly.
 fn call_or_local<R: CliRpc>(root: &Path, use_daemon: bool, request: &R) -> Result<R::Response> {
+    #[cfg(windows)]
+    let _ = use_daemon;
+    #[cfg(unix)]
     if use_daemon
         && let Ok(canon) = root.canonicalize()
         && canon.join(".ael").is_dir()
@@ -1342,7 +1369,7 @@ fn call_or_local<R: CliRpc>(root: &Path, use_daemon: bool, request: &R) -> Resul
 }
 
 fn daemon_disabled_by_env() -> bool {
-    env_flag("AEL_NO_DAEMON")
+    cfg!(windows) || env_flag("AEL_NO_DAEMON")
 }
 
 fn open_engine(root: &Path) -> Result<Engine> {
@@ -1424,6 +1451,7 @@ impl CheckOutputFormat {
     }
 }
 
+#[cfg(unix)]
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 enum ServeStatus {

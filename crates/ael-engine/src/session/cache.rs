@@ -23,28 +23,38 @@ pub(crate) struct Fingerprint(blake3::Hash);
 impl Fingerprint {
     pub(crate) fn for_spec(repo_root: &Path, ael_dir: &Path) -> Self {
         let mut entries = Vec::new();
+        #[cfg(windows)]
+        if is_reparse_point(ael_dir) {
+            return Self::finalize(vec![(PathBuf::from(".ael"), Self::symlink_digest(ael_dir))]);
+        }
         if ael_dir.exists() {
-            for entry in WalkDir::new(ael_dir)
+            let mut walker = WalkDir::new(ael_dir)
                 .follow_root_links(false)
-                .into_iter()
-                .filter_entry(|e| {
-                    let name = e.file_name().to_str().unwrap_or("");
-                    e.file_type().is_symlink() || (name != ".gen" && name != LOCK_FILENAME)
-                })
-                .filter_map(Result::ok)
-                .filter(|e| {
-                    let kind = e.file_type();
-                    kind.is_dir() || kind.is_file() || kind.is_symlink()
-                })
-            {
+                .into_iter();
+            while let Some(entry) = walker.next() {
+                let Ok(entry) = entry else { continue };
+                let kind = entry.file_type();
+                let link = kind.is_symlink();
+                #[cfg(windows)]
+                let link = link || is_reparse_point(entry.path());
+                if link || matches!(entry.file_name().to_str(), Some(".gen" | LOCK_FILENAME)) {
+                    if kind.is_dir() {
+                        walker.skip_current_dir();
+                    }
+                    if !link {
+                        continue;
+                    }
+                }
                 if let Ok(rel) = entry.path().strip_prefix(repo_root) {
                     // An empty package directory can shadow its sibling .k module.
-                    let digest = if entry.file_type().is_dir() {
-                        blake3::hash(b"dir\0")
-                    } else if entry.file_type().is_symlink() {
+                    let digest = if link {
                         Self::symlink_digest(entry.path())
-                    } else {
+                    } else if kind.is_dir() {
+                        blake3::hash(b"dir\0")
+                    } else if kind.is_file() {
                         Self::file_digest(entry.path())
+                    } else {
+                        continue;
                     };
                     entries.push((rel.to_path_buf(), digest));
                 }
@@ -84,6 +94,12 @@ impl Fingerprint {
             Err(_) => blake3::hash(b"unreadable\0"),
         }
     }
+}
+
+#[cfg(windows)]
+fn is_reparse_point(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|meta| crate::spec_fs::is_link(&meta))
 }
 
 #[derive(Debug, Clone)]
@@ -494,10 +510,12 @@ impl GitRevCache {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn for_spec_hashes_symlinks_and_detects_add_retarget_and_remove() {
         let tmp = tempfile::tempdir().unwrap();

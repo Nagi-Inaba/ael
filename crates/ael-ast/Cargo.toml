@@ -26,6 +26,9 @@ tree-sitter-rust.workspace = true
 tree-sitter-typescript.workspace = true
 walkdir.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+dunce = "1.0"
+
 [dev-dependencies]
 ael-testkit.workspace = true
 hegeltest.workspace = true
