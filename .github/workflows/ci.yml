@@ -98,3 +98,88 @@ jobs:
 
       - name: Run full gate
         run: ./scripts/gate.sh
+
+  windows:
+    runs-on: windows-latest
+    env:
+      AEL_NO_DAEMON: '1'
+      AEL_KCL_TIMEOUT_MS: '180000'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve trusted base revision
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          switch ($env:EVENT_NAME) {
+            'pull_request' {
+              if (!$env:BASE_REF) { throw 'Pull request is missing its base ref.' }
+              $base = git merge-base "refs/remotes/origin/$env:BASE_REF" HEAD
+            }
+            'push' {
+              if (!$env:PUSH_BEFORE) { throw 'Push is missing its previous commit.' }
+              $revision = if ($env:PUSH_BEFORE -eq ('0' * 40)) { 'HEAD' } else { $env:PUSH_BEFORE }
+              $base = git rev-parse --verify "${revision}^{commit}"
+            }
+            default { throw "Unsupported event $env:EVENT_NAME" }
+          }
+          if ($LASTEXITCODE -ne 0 -or $base -notmatch '^[0-9a-f]{40}$') { throw 'Could not resolve the trusted base commit.' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "AEL_BASE=$base" -Encoding utf8
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: ui/package.json
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Build the Workbench
+        shell: pwsh
+        run: |
+          pnpm --dir ui install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --dir ui build
+
+      - name: Lint the Windows build
+        run: cargo clippy --locked --workspace --lib --bins -- -D warnings
+
+      - name: Run portable and Windows-native Rust tests
+        run: >-
+          cargo test --locked --workspace --lib --bins
+          --test ast_suite --test cli_contracts --test sha256_repo --test windows_e2e
+          --test pr_comment --test sarif
+
+      - name: Build the native CLI with the embedded Workbench
+        run: cargo build --locked --bin ael --features ael-cli/embed-ui
+
+      - name: Check the repository and its trusted-base diff
+        shell: pwsh
+        run: |
+          & ./target/debug/ael.exe check --yes --strict --base $env:AEL_BASE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --check $env:AEL_BASE HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./target/debug/ael.exe diff --base $env:AEL_BASE HEAD --fail-on-breaking
+
+      - name: Test the Windows npm package and wrapper
+        run: node npm/scripts/test-npm-wrapper-win32.mjs

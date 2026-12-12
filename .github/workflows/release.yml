@@ -69,6 +69,9 @@ jobs:
             runner: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            binary: ael.exe
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,16 +89,28 @@ jobs:
         with:
           key: release-${{ matrix.target }}
       - name: Build the release binary with the embedded Workbench
+        if: runner.os != 'Windows'
         env:
           TARGET: ${{ matrix.target }}
           CARGO_PROFILE_RELEASE_STRIP: symbols
         run: |
           test -s ui/dist/index.html
           cargo build --locked --release --target "$TARGET" --bin ael --features ael-cli/embed-ui
+      - name: Build the Windows release binary with the embedded Workbench
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          if (!(Test-Path -LiteralPath 'ui/dist/index.html' -PathType Leaf) -or (Get-Item -LiteralPath 'ui/dist/index.html').Length -eq 0) {
+            throw 'The Workbench bundle is missing.'
+          }
+          cargo build --locked --release --target $env:TARGET --bin ael --features ael-cli/embed-ui
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/ael
+          path: target/${{ matrix.target }}/release/${{ matrix.binary || 'ael' }}
           if-no-files-found: error
 
   # The browser engine the hosted Workbench runs (ael.sh serves it), built like ael.sh's deploy
@@ -155,6 +170,7 @@ jobs:
           # `@0xff-ai/ael*` packages; remove it once trusting-publisher OIDC suffices.
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          test -s binaries/x86_64-pc-windows-msvc/ael.exe
           node npm/scripts/stage-packages.mjs --version "$VERSION" --binaries-dir binaries
           tag=latest
           if [[ "${VERSION%%+*}" == *-* ]]; then tag=next; fi
@@ -189,8 +205,10 @@ jobs:
         run: |
           mkdir release
           for target in binaries/*; do
-            chmod +x "$target/ael"
-            tar -C "$target" -czf "release/ael-${target##*/}.tar.gz" ael
+            binary=ael
+            if [[ "${target##*/}" == x86_64-pc-windows-msvc ]]; then binary=ael.exe; fi
+            chmod +x "$target/$binary"
+            tar -C "$target" -czf "release/ael-${target##*/}.tar.gz" "$binary"
           done
           cp wasm/ael-wasm.wasm release/
           cd release

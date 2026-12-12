@@ -2,7 +2,7 @@ import { chmod, copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promi
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
-// Each target artifact is unpacked as <binaries-dir>/<rust-target>/ael.
+// Each target artifact is unpacked as <binaries-dir>/<rust-target>/<binary>.
 const platforms = [
   ['darwin-arm64', 'aarch64-apple-darwin', 'darwin', 'arm64'],
   ['darwin-x64', 'x86_64-apple-darwin', 'darwin', 'x64'],
@@ -34,7 +34,13 @@ const readme = (await readFile(new URL('README.md', repoRoot), 'utf8'))
   .replaceAll('(LICENSE)', `(https://github.com/0xff-ai/ael/blob/v${version}/LICENSE)`);
 const output = join('dist', 'npm');
 const optionalDependencies = {};
-const binaries = platforms.map(([, target]) => join(binariesDir, target, 'ael'));
+const windowsTarget = 'x86_64-pc-windows-msvc';
+const windowsBinary = join(binariesDir, windowsTarget, 'ael.exe');
+const windows = await stat(windowsBinary).catch((error) => {
+  if (error.code !== 'ENOENT') throw error;
+});
+if (windows) platforms.push(['win32-x64', windowsTarget, 'win32', 'x64', undefined, 'ael.exe']);
+const binaries = platforms.map(([, target, , , , filename = 'ael']) => join(binariesDir, target, filename));
 for (const binary of binaries) {
   if (!(await stat(binary)).isFile()) throw new Error(`Expected a binary file at ${binary}`);
 }
@@ -50,7 +56,7 @@ async function stage(dir, manifest, filename, source) {
   await writeFile(join(packageDir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
-for (const [platform, target, os, cpu, libc] of platforms) {
+for (const [platform, target, os, cpu, libc, filename = 'ael'] of platforms) {
   const dir = `ael-${platform}`;
   const name = `@0xff-ai/${dir}`;
   optionalDependencies[name] = version;
@@ -64,7 +70,7 @@ for (const [platform, target, os, cpu, libc] of platforms) {
     cpu: [cpu],
     ...(libc && { libc: [libc] }),
     files: ['bin', ...sharedFiles],
-  }, 'ael', join(binariesDir, target, 'ael'));
+  }, filename, join(binariesDir, target, filename));
 }
 await stage('ael', { ...wrapper, version, optionalDependencies }, 'ael.js',
   new URL(wrapper.bin.ael, wrapperDir));

@@ -21,6 +21,7 @@
     "@0xff-ai/ael-darwin-arm64": "0.2.0",
     "@0xff-ai/ael-darwin-x64": "0.2.0",
     "@0xff-ai/ael-linux-x64-gnu": "0.2.0",
-    "@0xff-ai/ael-linux-arm64-gnu": "0.2.0"
+    "@0xff-ai/ael-linux-arm64-gnu": "0.2.0",
+    "@0xff-ai/ael-win32-x64": "0.2.0"
   }
 }

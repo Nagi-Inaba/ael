@@ -210,7 +210,11 @@ impl Manage {
                         let path = std::path::absolute(path)?;
                         let path = path.to_str().context("--bin must be valid UTF-8")?;
                         ensure!(!path.contains('\n'), "--bin must fit on one line");
-                        shell_word(path)
+                        #[cfg(unix)]
+                        let path = shell_word(path);
+                        #[cfg(windows)]
+                        let path = path.to_owned();
+                        path
                     }
                     None => "ael".to_owned(),
                 };
@@ -245,6 +249,10 @@ impl Selection {
         }
         if !matches!(self.target, Target::ClaudeCode) {
             integrations.push(Integration::Git);
+        }
+        #[cfg(windows)]
+        if !self.global && matches!(self.target, Target::All) {
+            integrations.push(Integration::Skill);
         }
         let changes = plan_integrations(root, &integrations, self.global, edit)?;
         if !self.dry_run {
@@ -336,10 +344,14 @@ fn apply_changes(changes: &[Change]) -> Result<()> {
 
 fn claude_path(root: &Path, global: bool, file: &str) -> Result<PathBuf> {
     if global {
-        let home = env::var_os("HOME")
-            .or_else(|| if cfg!(windows) { env::var_os("USERPROFILE") } else { None })
-            .filter(|value| !value.is_empty())
-            .context("HOME is unset")?;
+        #[cfg(unix)]
+        let home = env::var_os("HOME").filter(|value| !value.is_empty()).context("HOME is unset")?;
+        #[cfg(windows)]
+        let home = ["USERPROFILE", "HOME"]
+            .into_iter()
+            .filter_map(env::var_os)
+            .find(|value| !value.is_empty())
+            .context("USERPROFILE and HOME are unset")?;
         Ok(PathBuf::from(home).join(file))
     } else {
         Ok(root.join(file))
@@ -554,6 +566,19 @@ fn shell_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
+#[cfg(windows)]
+fn powershell_word(word: &str) -> String {
+    let mut quoted = String::from("'");
+    for ch in word.chars() {
+        if matches!(ch, '\'' | '‘' | '’' | '‚' | '‛') {
+            quoted.push(ch);
+        }
+        quoted.push(ch);
+    }
+    quoted.push('\'');
+    quoted
+}
+
 fn mark_command(body: &str, scope: &str) -> String {
     // A shell comment identifies ownership even when the command is edited. The digest lets
     // status detect drift without resolving the user's binary or guessing their base revision.
@@ -607,14 +632,30 @@ const EVENTS: [Event; 3] = [
 
 impl Event {
     fn registration(&self, bin: &str, base: Option<&GitRev>) -> Value {
+        #[cfg(unix)]
         let mut command = format!("{bin} hook claude-code {}", self.arg);
+        #[cfg(windows)]
+        let mut command = format!(
+            "$ErrorActionPreference = 'Stop'; $utf8 = [Text.UTF8Encoding]::new($false); \
+             [Console]::InputEncoding = $utf8; [Console]::OutputEncoding = $utf8; \
+             $OutputEncoding = $utf8; [Console]::In.ReadToEnd() | & {} hook claude-code {}",
+            powershell_word(bin), self.arg
+        );
         if let Some(base) = base {
             command.push_str(" --base ");
+            #[cfg(unix)]
             command.push_str(&shell_word(base.as_str()));
+            #[cfg(windows)]
+            command.push_str(&powershell_word(base.as_str()));
         }
-        let mut group = json!({
-            "hooks": [{"type": "command", "command": mark_command(&command, self.name)}]
-        });
+        #[cfg(windows)]
+        command.push_str("; exit $LASTEXITCODE");
+        let command = mark_command(&command, self.name);
+        #[cfg(unix)]
+        let action = json!({"type": "command", "command": command});
+        #[cfg(windows)]
+        let action = json!({"type": "command", "shell": "powershell", "command": command});
+        let mut group = json!({"hooks": [action]});
         if let Some(matcher) = self.matcher {
             group["matcher"] = json!(matcher);
         }
@@ -635,9 +676,14 @@ impl Event {
                 .iter()
                 .filter_map(|action| Some((action, owned_command(action)?)))
             {
+                #[cfg(unix)]
+                let valid_shell = action.as_object().is_some_and(|fields| fields.len() == 2);
+                #[cfg(windows)]
+                let valid_shell = action["shell"] == "powershell"
+                    && action.as_object().is_some_and(|fields| fields.len() == 3);
                 state = if state == State::Missing
                     && group.get("matcher") == matcher.as_ref()
-                    && action.as_object().is_some_and(|fields| fields.len() == 2)
+                    && valid_shell
                     && action["type"] == "command"
                     && valid_command(command, self.name)
                 {
@@ -988,6 +1034,25 @@ fn git_hook_command(
 ) -> Result<String> {
     use std::fmt::Write as _;
 
+    #[cfg(windows)]
+    let quoted_bin;
+    #[cfg(windows)]
+    let bin = if bin == "ael" {
+        bin
+    } else {
+        quoted_bin = shell_word(bin);
+        &quoted_bin
+    };
+    #[cfg(unix)]
+    let snapshot_path = r#"snapshot=$(cd "$tmp" && pwd -P)/worktree"#;
+    #[cfg(unix)]
+    let private_index = "$tmp/index";
+    #[cfg(windows)]
+    let snapshot_path = r#"native_tmp=$(cd "$tmp" && pwd -W 2>/dev/null) || native_tmp=$(cygpath -am "$tmp")
+    snapshot="$native_tmp/worktree""#;
+    #[cfg(windows)]
+    let private_index = "$native_tmp/index";
+
     if let Some(target) = original {
         let saved = serde_json::to_string(target.as_os_str().as_encoded_bytes())?;
         writeln!(body, "{GIT_ORIGINAL}{saved}")?;
@@ -1016,11 +1081,11 @@ fn git_hook_command(
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
-    snapshot=$(cd "$tmp" && pwd -P)/worktree
+    {snapshot_path}
     if [ -f "$index" ]; then
         cp "$index" "$tmp/index"
     fi
-    tree=$(GIT_INDEX_FILE="$tmp/index" git write-tree)
+    tree=$(GIT_INDEX_FILE="{private_index}" git write-tree)
     if ! head=$(git rev-parse --verify --quiet HEAD); then
         head="ref: $(git symbolic-ref HEAD)"
     fi

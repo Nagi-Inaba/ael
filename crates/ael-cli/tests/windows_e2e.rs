@@ -3,8 +3,8 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
 use ael_engine::{EditContractBatch, EditContractItem, SpecDir, SpecPath};
@@ -28,6 +28,11 @@ fn ael(root: &Path) -> Command {
         .current_dir(root)
         .env("AEL_NO_DAEMON", "1")
         .env("AEL_NO_CACHE", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            root.join(".git/ael-test-global-config"),
+        )
         .env("KCL_PKG_PATH", root.join("vendor-test"));
     command
 }
@@ -115,6 +120,222 @@ fn contract_rejects_parent_traversal_in_verbatim_prospective_paths() {
     assert_eq!(error.code, ItemErrorCode::OutsideRepo);
     assert_eq!(file, "src/future.rs");
     assert!(!contract.exists);
+}
+
+fn executable_with_spaces(dir: &Path) -> PathBuf {
+    let path = dir.join("AEL tool's folder").join("ael.exe");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_ael"), &path).unwrap();
+    path
+}
+
+fn git(root: &Path, args: &[&str]) -> Output {
+    Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            root.join(".git/ael-test-global-config"),
+        )
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("MSYS_NO_PATHCONV", "1")
+        .env("MSYS2_ARG_CONV_EXCL", "*")
+        .env("AEL_NO_DAEMON", "1")
+        .env("AEL_NO_CACHE", "1")
+        .env("KCL_PKG_PATH", root.join("vendor-test"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn git_ok(root: &Path, args: &[&str]) -> Vec<u8> {
+    let output = git(root, args);
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    output.stdout
+}
+
+#[test]
+fn git_pre_commit_checks_staged_changes_with_native_paths() {
+    let repo = TestRepo::new();
+    let root = repo.root();
+    repo.with_kcl_mod("fixture", &[])
+        .spec("system.k", SYSTEM)
+        .write("src/lib.rs", "pub fn tick() {}\n");
+    git_ok(root, &["config", "user.name", "AEL Test"]);
+    git_ok(
+        root,
+        &["config", "user.email", "ael-test@users.noreply.github.com"],
+    );
+    git_ok(root, &["config", "core.autocrlf", "false"]);
+    let hook_path = repo.path(".git/hooks/pre-commit");
+    let original = "#!/usr/bin/env sh\nprintf '%s\\n' ran > 'existing hook ran'\n";
+    repo.write(".git/hooks/pre-commit", original);
+    let binaries = tempfile::tempdir().unwrap();
+    let binary = executable_with_spaces(binaries.path());
+    run(root, &["lock"]);
+    run(
+        root,
+        &[
+            "hook",
+            "install",
+            "git-pre-commit",
+            "--bin",
+            binary.to_str().unwrap(),
+        ],
+    );
+    git_ok(
+        root,
+        &[
+            "add",
+            "--",
+            ".ael/kcl.mod",
+            ".ael/system.k",
+            ".ael/ael.lock",
+            "src/lib.rs",
+        ],
+    );
+    git_ok(root, &["commit", "-m", "test: initial policy"]);
+    assert!(repo.path("existing hook ran").is_file());
+
+    repo.write("src/lib.rs", "pub fn tick() { let _ = 1; }\n");
+    git_ok(root, &["add", "--", "src/lib.rs"]);
+    git_ok(root, &["commit", "-m", "test: source change"]);
+    let head = git_ok(root, &["rev-parse", "HEAD"]);
+
+    repo.spec("system.k", &SYSTEM.replace("Fixture.", "Updated fixture."));
+    git_ok(root, &["add", "--", ".ael/system.k"]);
+    let hook = git(root, &["hook", "run", "pre-commit"]);
+    assert_eq!(hook.status.code(), Some(3), "{hook:?}");
+    let commit = git(root, &["commit", "-m", "test: reject policy change"]);
+    assert_eq!(commit.status.code(), Some(1), "{commit:?}");
+    assert_eq!(git_ok(root, &["rev-parse", "HEAD"]), head);
+    git_ok(
+        root,
+        &[
+            "-c",
+            "ael.architect=true",
+            "commit",
+            "-m",
+            "test: accept policy change",
+        ],
+    );
+
+    run(root, &["hook", "uninstall", "git-pre-commit"]);
+    assert_eq!(fs::read_to_string(hook_path).unwrap(), original);
+    assert_eq!(
+        run_json(root, &["hook", "status", "--json"])["git_pre_commit"]["state"],
+        "missing"
+    );
+}
+
+fn hook_settings(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn run_claude_registration(command: &str, root: &Path) -> Value {
+    let mut child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", command])
+        .current_dir(root)
+        .env("CLAUDE_PROJECT_DIR", root)
+        .env("AEL_NO_DAEMON", "1")
+        .env("AEL_NO_CACHE", "1")
+        .env("KCL_PKG_PATH", root.join("vendor-test"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(
+        child.stdin.take().unwrap(),
+        &serde_json::json!({
+            "session_id": "win-session",
+            "cwd": root,
+        }),
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "Claude Code hook: {output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn agent_skills_and_powershell_hooks_install_and_uninstall_cleanly() {
+    let mut repo = TestRepo::new();
+    repo.with_kcl_mod("fixture", &[])
+        .spec("system.k", SYSTEM)
+        .write("src/lib.rs", "pub fn tick() {}\n");
+    repo.commit("fixture policy");
+    let root = repo.root();
+    let settings = repo.path(".claude/settings.json");
+    let shared = repo.path(".agents/skills/ael/SKILL.md");
+    let claude = repo.path(".claude/skills/ael/SKILL.md");
+    let user = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo user hook"}]}]},"permissions":{"allow":["Read"]}}"#;
+    repo.write(".claude/settings.json", user);
+    run(
+        root,
+        &["setup", "--yes", "--mode", "skip", "--skills", "all"],
+    );
+    assert_eq!(fs::read(&shared).unwrap(), fs::read(&claude).unwrap());
+
+    let binaries = tempfile::tempdir().unwrap();
+    let binary = executable_with_spaces(binaries.path());
+    let pin = binary.to_str().unwrap();
+    run(
+        root,
+        &["hook", "install", "all", "--bin", pin, "--base", "HEAD"],
+    );
+    let status = run_json(root, &["hook", "status", "--json"]);
+    for integration in ["claude_code", "skill", "git_pre_commit"] {
+        assert_eq!(status[integration]["state"], "installed");
+    }
+    let installed = hook_settings(&settings);
+    let action = &installed["hooks"]["SessionStart"][0]["hooks"][0];
+    assert_eq!(action["shell"], "powershell");
+    let response = run_claude_registration(action["command"].as_str().unwrap(), root);
+    assert_eq!(
+        response["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+
+    let profile = tempfile::tempdir().unwrap();
+    let global = |args: &[&str]| {
+        let output = ael(root)
+            .env_remove("HOME")
+            .env("USERPROFILE", profile.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    global(&[
+        "hook",
+        "install",
+        "claude-code",
+        "--global",
+        "--bin",
+        pin,
+        "--json",
+    ]);
+    let global_status = global(&["hook", "status", "--global", "--json"]);
+    assert_eq!(global_status["claude_code"]["state"], "installed");
+    assert!(profile.path().join(".claude/settings.json").is_file());
+    let global_skill = profile.path().join(".claude/skills/ael/SKILL.md");
+    assert_eq!(fs::read(&global_skill).unwrap(), fs::read(&claude).unwrap());
+    global(&["hook", "uninstall", "claude-code", "--global", "--json"]);
+    assert_eq!(
+        global(&["hook", "status", "--global", "--json"])["claude_code"]["state"],
+        "missing"
+    );
+    assert!(!global_skill.exists());
+
+    run(root, &["hook", "uninstall", "all"]);
+    assert_eq!(
+        hook_settings(&settings),
+        serde_json::from_str::<Value>(user).unwrap()
+    );
+    assert!(!shared.exists());
+    assert!(!claude.exists());
 }
 
 fn junction(path: &Path, target: &Path) {
